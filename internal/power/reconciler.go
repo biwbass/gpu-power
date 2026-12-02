@@ -1,0 +1,196 @@
+// Package power is the gpu-power state machine: it wakes the GPU worker VM
+// when GPU work is waiting and puts it to sleep when it has been idle, as
+// designed in bootstrap-device's ADR 0001.
+package power
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/biwbass/gpu-power/internal/proxmox"
+)
+
+// Config is everything the state machine needs to know. Zero durations are
+// replaced by the defaults in withDefaults.
+type Config struct {
+	NodeName string
+	// TaintKey is the GPU node's taint (dedicated=gpu:NoSchedule). A Pending
+	// pod that tolerates it is a wake signal.
+	TaintKey string
+
+	IdleGrace       time.Duration // idle this long before sleeping
+	ShutdownTimeout time.Duration // passed to Proxmox status/shutdown
+	WakeTimeout     time.Duration // longer than this to become ready is reported
+	DrainTimeout    time.Duration // pods still on the node after this abort the sleep
+	// UnreachableAfter: VM running but Node not Ready for this long is reported.
+	UnreachableAfter time.Duration
+	// RequireGPU: a wake is complete only once nvidia.com/gpu is allocatable.
+	RequireGPU bool
+
+	Maintenance *Window
+
+	// ObserveOnly logs every decision but changes nothing: no Proxmox start or
+	// shutdown, no cordon, no eviction, no Node patch. The state machine runs
+	// on an in-memory copy of the Node's state instead.
+	ObserveOnly bool
+}
+
+// Fixed timings that are not worth a flag.
+const (
+	startRetry     = 60 * time.Second // re-send start if the VM is still stopped
+	shutdownMargin = 60 * time.Second // grace on top of ShutdownTimeout before giving up
+	maxPoll        = time.Minute      // Proxmox is not watched, so poll at least this often
+	soon           = time.Second
+	shortPoll      = 10 * time.Second
+	drainPoll      = 5 * time.Second
+)
+
+func (c Config) withDefaults() Config {
+	if c.TaintKey == "" {
+		c.TaintKey = "dedicated"
+	}
+	if c.IdleGrace == 0 {
+		c.IdleGrace = 10 * time.Minute
+	}
+	if c.ShutdownTimeout == 0 {
+		c.ShutdownTimeout = 180 * time.Second
+	}
+	if c.WakeTimeout == 0 {
+		c.WakeTimeout = 10 * time.Minute
+	}
+	if c.DrainTimeout == 0 {
+		c.DrainTimeout = 5 * time.Minute
+	}
+	if c.UnreachableAfter == 0 {
+		c.UnreachableAfter = 10 * time.Minute
+	}
+	return c
+}
+
+// EventRecorder is the subset of the events.k8s.io recorder used here.
+type EventRecorder interface {
+	Eventf(regarding runtime.Object, related runtime.Object, eventtype, reason, action, note string, args ...interface{})
+}
+
+// Reconciler drives the GPU node through waking, awake, draining and asleep.
+// It runs as a single worker, so the in-memory fields need no locking.
+type Reconciler struct {
+	client.Client
+	PVE       proxmox.API
+	Events    EventRecorder
+	Metrics   *Metrics
+	Cfg       Config
+	Now       func() time.Time
+	shadow    *view     // ObserveOnly: the state the Node would have
+	lastStart time.Time // rate-limits start calls
+	// Report each wake timeout and unreachable spell once, not every poll.
+	wakeTimeoutFor   time.Time
+	unreachableNoted bool
+}
+
+// New returns a Reconciler with defaults applied.
+func New(c client.Client, pve proxmox.API, ev EventRecorder, m *Metrics, cfg Config) *Reconciler {
+	m.ObserveOnly.Set(0)
+	if cfg.ObserveOnly {
+		m.ObserveOnly.Set(1)
+	}
+	return &Reconciler{Client: c, PVE: pve, Events: ev, Metrics: m, Cfg: cfg.withDefaults(), Now: time.Now}
+}
+
+// SetupWithManager watches the GPU Node, and every Pod that is on it or is a
+// wake signal for it. Everything maps to one reconcile key: the Node.
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	name := r.Cfg.NodeName
+	key := []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name}}}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("gpu-power").
+		For(&corev1.Node{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
+			return o.GetName() == name
+		}))).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+			p, ok := o.(*corev1.Pod)
+			if !ok {
+				return nil
+			}
+			if p.Spec.NodeName == name || isPendingGPUPod(p, r.Cfg.TaintKey) {
+				return key
+			}
+			return nil
+		})).
+		Complete(r)
+}
+
+// Reconcile reads the Node, the VM and the pods, and takes at most one step.
+func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	node := &corev1.Node{}
+	if err := r.Get(ctx, types.NamespacedName{Name: r.Cfg.NodeName}, node); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	vm, err := r.PVE.Status(ctx)
+	if err != nil {
+		r.Metrics.ProxmoxErrors.WithLabelValues("status").Inc()
+		return ctrl.Result{}, fmt.Errorf("read VM status: %w", err)
+	}
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list pods: %w", err)
+	}
+
+	now := r.Now()
+	v := r.load(node)
+	s := &step{r: r, ctx: ctx, node: node, vm: vm, pods: pods.Items, now: now, v: v}
+	res, err := s.run()
+
+	r.Metrics.setState(s.v.State)
+	r.checkUnreachable(ctx, node, vm, s.v.State, now)
+	if res.RequeueAfter <= 0 || res.RequeueAfter > maxPoll {
+		res.RequeueAfter = maxPoll
+	}
+	return res, err
+}
+
+// checkUnreachable reports a VM that Proxmox says is running while its Node
+// has not been Ready for a long time. It never resets the VM: a person
+// decides that (ADR 0001, section 3).
+func (r *Reconciler) checkUnreachable(ctx context.Context, node *corev1.Node, vm proxmox.VMStatus, st State, now time.Time) {
+	c := readyCondition(node)
+	bad := vm == proxmox.StatusRunning && st == StateAwake && c != nil &&
+		c.Status != corev1.ConditionTrue && now.Sub(c.LastTransitionTime.Time) > r.Cfg.UnreachableAfter
+	if !bad {
+		r.Metrics.UnreachableWhileAwake.Set(0)
+		r.unreachableNoted = false
+		return
+	}
+	r.Metrics.UnreachableWhileAwake.Set(1)
+	if !r.unreachableNoted {
+		r.unreachableNoted = true
+		r.event(ctx, node, corev1.EventTypeWarning, "NodeUnreachable",
+			"VM is running but the Node has not been Ready since %s; not resetting it",
+			c.LastTransitionTime.UTC().Format(time.RFC3339))
+	}
+}
+
+func (r *Reconciler) event(ctx context.Context, node *corev1.Node, typ, reason, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log := logf.FromContext(ctx)
+	if r.Cfg.ObserveOnly {
+		log.Info("observe-only: would record event", "reason", reason, "message", msg)
+		return
+	}
+	log.Info(msg, "reason", reason)
+	if r.Events != nil {
+		r.Events.Eventf(node, nil, typ, reason, "PowerState", "%s", msg)
+	}
+}

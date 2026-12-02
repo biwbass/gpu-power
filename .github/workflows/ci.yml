@@ -1,0 +1,214 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# The runners are pods on two Raspberry Pis. A superseded run is not worth the
+# node time.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: registry.jordanthomas.site
+  IMAGE_NAME: gpu-power
+
+jobs:
+  check:
+    # The biwbass org scale set (homelab-infra apps/arc-runners-org). This
+    # label is that chart's runnerScaleSetName.
+    runs-on: biwbass
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Format
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on: $unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  image:
+    needs: check
+    # Only main publishes. A PR gets the checks above; it does not get to push
+    # a tag into the registry.
+    if: github.event_name != 'pull_request'
+    runs-on: biwbass
+    outputs:
+      tag: ${{ steps.tag.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Anonymous pull, authenticated push -- see apps/registry/README.md in
+      # homelab-infra. The credentials are the zot htpasswd account.
+      - name: Log in to the registry
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          printf '%s' "$REGISTRY_PASSWORD" \
+            | docker login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin
+
+      # A docker-container builder, because the default docker driver cannot
+      # push a multi-platform manifest list. The Dockerfile cross-compiles, so
+      # amd64 needs no emulation on the arm64 runner.
+      - name: Build and push (arm64, amd64)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.sha }}
+        run: |
+          docker buildx create --name gpu-power --driver docker-container --use
+          docker buildx build \
+            --platform linux/arm64,linux/amd64 \
+            --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --push \
+            .
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker buildx rm gpu-power || true
+          docker logout "$REGISTRY" || true
+
+      # No :latest and no branch tag on purpose: policy/workloads.rego in
+      # homelab-infra rejects both, and a floating tag would leave Argo with
+      # nothing to roll back to.
+      - name: Summary
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.sha }}
+        run: |
+          {
+            echo "### Pushed"
+            echo
+            echo '```'
+            echo "image: $IMAGE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Opens the image-tag bump in homelab-infra, the same way hailo-detect does.
+  # Skips until the bump App is configured here.
+  release:
+    needs: image
+    if: needs.image.result == 'success' && vars.BUMP_APP_CLIENT_ID != ''
+    runs-on: biwbass
+
+    env:
+      INFRA_REPO: biwbass/homelab-infra
+      MANIFEST: apps/gpu-power/manifests/deployment.yaml
+
+    steps:
+      # A GitHub App installation token: scoped to one repo, an hour long, and
+      # unlike GITHUB_TOKEN it can reach homelab-infra and its PRs trigger
+      # validate there (which automerge waits on).
+      - name: Mint an installation token
+        id: app-token
+        uses: actions/create-github-app-token@v3.2.0
+        with:
+          client-id: ${{ vars.BUMP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BUMP_APP_PRIVATE_KEY }}
+          owner: biwbass
+          repositories: homelab-infra
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.INFRA_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: infra
+
+      - name: Rewrite the image tag
+        id: bump
+        working-directory: infra
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          prefix="${REGISTRY}/${IMAGE_NAME}:"
+          if [ ! -f "$MANIFEST" ]; then
+            echo "::notice::$MANIFEST does not exist yet -- nothing to bump."
+            exit 0
+          fi
+          # Anchored on the full image prefix and required to match exactly
+          # once: rewriting the wrong line is worse than failing.
+          matches="$(grep -c "image: ${prefix}" "$MANIFEST" || true)"
+          if [ "$matches" != "1" ]; then
+            echo "::error::expected exactly one 'image: ${prefix}...' line in $MANIFEST, found $matches"
+            exit 1
+          fi
+          sed -i "s|image: ${prefix}.*|image: ${prefix}${IMAGE_TAG}|" "$MANIFEST"
+          if git diff --quiet; then
+            echo "::notice::$MANIFEST already points at ${IMAGE_TAG}"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the bump branch
+        id: branch
+        if: steps.bump.outputs.changed
+        working-directory: infra
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          # Named after the tag, so a re-run lands on the same branch. --force
+          # only ever overwrites an identical edit from an earlier run.
+          branch="bump/gpu-power-${IMAGE_TAG}"
+          git switch -c "$branch"
+          git commit -qam "Deploy gpu-power ${IMAGE_TAG}"
+          git push -q --force origin "$branch"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      # github-script, because gh is not installed in the ARC runner image.
+      - name: Open the bump PR
+        if: steps.bump.outputs.changed
+        uses: actions/github-script@v7
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const [owner, repo] = process.env.INFRA_REPO.split("/");
+            const head = process.env.BRANCH;
+            const image = `${process.env.REGISTRY}/${process.env.IMAGE_NAME}:${process.env.IMAGE_TAG}`;
+            const open = await github.rest.pulls.list({ owner, repo, state: "open", head: `${owner}:${head}` });
+            let url = open.data[0]?.html_url;
+            if (!url) {
+              const created = await github.rest.pulls.create({
+                owner, repo, base: "main", head,
+                title: `Deploy gpu-power ${process.env.IMAGE_TAG}`,
+                body: [
+                  `Image built from \`${context.repo.owner}/${context.repo.repo}@${context.sha}\`:`,
+                  "",
+                  `\`${image}\``,
+                  "",
+                  "Opened by that repo's ci workflow.",
+                ].join("\n"),
+              });
+              url = created.data.html_url;
+            }
+            core.notice(url);
