@@ -139,7 +139,8 @@ The tests run the state machine against controller-runtime's fake client and
 a fake Proxmox. The Proxmox client is tested against an `httptest` server.
 
 CI (`.github/workflows/ci.yml`) runs on the `biwbass` org's ARC runners:
-- **Every push:** gofmt, vet and tests.
+- **Every push:** gofmt, vet and tests (without `-race`: the runners have no
+  C compiler, so run that locally).
 - **Merges to `main`:** also builds the image for arm64 and amd64 and pushes
   it to `registry.jordanthomas.site/gpu-power:<short-sha>`.
 - **After that:** opens a PR in homelab-infra that bumps the image line, once

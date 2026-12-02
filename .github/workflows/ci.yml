@@ -43,8 +43,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # -race needs cgo, and the runner image has no C compiler. Run it
+      # locally (README, "Development").
       - name: Test
-        run: go test -race ./...
+        run: go test ./...
 
   image:
     needs: check
