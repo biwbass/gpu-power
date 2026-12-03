@@ -1,9 +1,11 @@
 // Package proxmox is the minimal Proxmox VE API client gpu-power needs: read
-// a VM's status, start it, and ask it to shut down cleanly.
+// a VM's status, start it, ask it to shut down cleanly, list the host's
+// guests, and ask the host itself to shut down.
 //
-// It deliberately has no stop, reset or forceStop call. The token it runs with
-// has VM.PowerMgmt, which would allow them, so the only guarantee that the
-// controller never hard-stops the VM is that this package cannot express it.
+// It deliberately has no stop, reset or forceStop call, and no node reboot.
+// The token it runs with has VM.PowerMgmt and Sys.PowerMgmt, which would allow
+// them, so the only guarantee that the controller never hard-stops anything
+// is that this package cannot express it.
 package proxmox
 
 import (
@@ -12,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -34,6 +38,17 @@ type API interface {
 	Status(ctx context.Context) (VMStatus, error)
 	Start(ctx context.Context) error
 	Shutdown(ctx context.Context, timeout time.Duration) error
+	// Guests lists the host's VMs and containers that the token can see.
+	Guests(ctx context.Context) ([]Guest, error)
+	// ShutdownHost asks the Proxmox node to shut down cleanly.
+	ShutdownHost(ctx context.Context) error
+}
+
+// Guest is one VM or container on the node.
+type Guest struct {
+	Kind   string // "qemu" or "lxc"
+	VMID   int
+	Status string // "running", "stopped", ...
 }
 
 // Client talks to one VM on one Proxmox node.
@@ -72,8 +87,22 @@ func New(baseURL, pveNode string, vmid int, tokenID, tokenSecret string) (*Clien
 		node:    pveNode,
 		vmid:    vmid,
 		auth:    "PVEAPIToken=" + tokenID + "=" + tokenSecret,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		http:    &http.Client{Timeout: 30 * time.Second, Transport: transport()},
 	}, nil
+}
+
+// transport is the default one with a short connect timeout. While the host
+// is off nothing answers on its address, and every poll would otherwise wait
+// out the whole client timeout before reporting it unreachable.
+func transport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = 10 * time.Second
+	return t
+}
+
+func (c *Client) nodePath(suffix string) string {
+	return fmt.Sprintf("%s/api2/json/nodes/%s/%s", c.baseURL, url.PathEscape(c.node), suffix)
 }
 
 func (c *Client) vmPath(suffix string) string {
@@ -113,6 +142,49 @@ func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 	return c.do(ctx, http.MethodPost, c.vmPath("status/shutdown"), form, nil)
 }
 
+// Guests lists the node's QEMU VMs and LXC containers. Proxmox only returns
+// guests the token has VM.Audit on.
+func (c *Client) Guests(ctx context.Context) ([]Guest, error) {
+	var out []Guest
+	for _, kind := range []string{"qemu", "lxc"} {
+		var resp struct {
+			Data []struct {
+				VMID   flexInt `json:"vmid"`
+				Status string  `json:"status"`
+			} `json:"data"`
+		}
+		if err := c.do(ctx, http.MethodGet, c.nodePath(kind), nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, g := range resp.Data {
+			out = append(out, Guest{Kind: kind, VMID: int(g.VMID), Status: g.Status})
+		}
+	}
+	return out, nil
+}
+
+// ShutdownHost asks the node to shut down. Proxmox stops its guests first,
+// then powers off. "reboot" is the only other command, and is never sent.
+func (c *Client) ShutdownHost(ctx context.Context) error {
+	form := url.Values{}
+	form.Set("command", "shutdown")
+	return c.do(ctx, http.MethodPost, c.nodePath("status"), form, nil)
+}
+
+// flexInt accepts a number or a numeric string: the qemu list returns vmid as
+// a number, the lxc list as a string.
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	i, err := strconv.Atoi(s)
+	if err != nil {
+		return fmt.Errorf("vmid %s: %w", b, err)
+	}
+	*f = flexInt(i)
+	return nil
+}
+
 // do sends one request. The token is never included in returned errors.
 func (c *Client) do(ctx context.Context, method, target string, form url.Values, out any) error {
 	var body io.Reader
@@ -131,7 +203,9 @@ func (c *Client) do(ctx context.Context, method, target string, form url.Values,
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, redact(target), err)
+		// No answer at all: refused, timed out, no route. While the host is
+		// off this is the expected result.
+		return &UnreachableError{Method: method, Path: redact(target), Err: unwrapURL(err)}
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -158,6 +232,53 @@ func redact(target string) string {
 		return u.Path
 	}
 	return "<url>"
+}
+
+// unwrapURL drops the *url.Error wrapper, whose message repeats the full URL.
+func unwrapURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// UnreachableError means the API did not answer at all. An HTTPError, even a
+// 401, means it did: the host is up.
+type UnreachableError struct {
+	Method, Path string
+	Err          error
+}
+
+// Error names the kind of failure only. The underlying dial error carries the
+// host's address, which stays out of logs and Events.
+func (e *UnreachableError) Error() string {
+	return fmt.Sprintf("%s %s: no answer (%s)", e.Method, e.Path, reason(e.Err))
+}
+
+func reason(err error) string {
+	var dns *net.DNSError
+	var ne net.Error
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return "no route to host"
+	case errors.As(err, &dns):
+		return "DNS lookup failed"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timed out"
+	default:
+		return "transport error"
+	}
+}
+
+func (e *UnreachableError) Unwrap() error { return e.Err }
+
+// IsUnreachable reports whether err means the API did not answer.
+func IsUnreachable(err error) bool {
+	var u *UnreachableError
+	return errors.As(err, &u)
 }
 
 // HTTPError is a non-2xx answer from the API.

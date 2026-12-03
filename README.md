@@ -3,9 +3,14 @@
 Powers the homelab's GPU worker on and off on demand. The worker is a Proxmox
 VM (`gpu.k8s.internal`, VM 201) with a passed-through GPU. gpu-power starts it
 when GPU work is waiting, and shuts it down cleanly once it has been idle.
+Once the VM has been off for a while, it shuts down the Proxmox host too, and
+wakes it with Wake-on-LAN when work comes back.
 
-The design is in
-[bootstrap-device ADR 0001](https://github.com/biwbass/bootstrap-device/blob/main/docs/adr/0001-gpu-worker-sleep-wake.md).
+The design is in bootstrap-device
+[ADR 0001](https://github.com/biwbass/bootstrap-device/blob/main/docs/adr/0001-gpu-worker-sleep-wake.md)
+(the VM) and
+[ADR 0003](https://github.com/biwbass/bootstrap-device/blob/main/docs/adr/0003-gpu-host-power-off-wake-on-lan.md)
+(the host).
 This repo holds the code and builds the image. Where it runs is in
 [homelab-infra `apps/gpu-power`](https://github.com/biwbass/homelab-infra/tree/main/apps/gpu-power).
 
@@ -42,9 +47,42 @@ asleep ──(GPU pod Pending, hold, or maintenance)──▶ waking ──(read
   way to express them. A VM that is running while its Node is unreachable is
   reported (`gpu_power_node_unreachable_while_running`) and left alone.
 - **Restarts resume.** Timestamps are Node annotations
-  (`power.homelab.internal/idle-since`, `wake-started`, `drain-started` and
-  `shutdown-started`), so a restarted controller picks up mid-wake or
+  (`power.homelab.internal/idle-since`, `wake-started`, `drain-started`,
+  `shutdown-started`, `asleep-since`, `host-shutdown-started` and
+  `host-wake-started`), so a restarted controller picks up mid-wake or
   mid-sleep.
+
+### The Proxmox host
+
+```
+asleep ──(asleep for --host-idle-grace, no other guest running)──▶ host-stopping
+   ▲                                                                     │
+   │                                                     (API stops answering)
+   │                                                                     ▼
+waking ◀──(API answers)── host-waking ◀──(GPU pod Pending, hold, maintenance)── host-off
+```
+
+- **Off.** After the VM has been `asleep` for `--host-idle-grace`, gpu-power
+  lists the host's VMs and containers. If none but VM 201 is running, it
+  calls `POST /nodes/{node}/status command=shutdown`. The host counts as off
+  once the API has not answered for three polls in a row. If it still
+  answers after `--host-shutdown-timeout`, the host is left on and the state
+  goes back to `asleep`.
+- **On.** The same wake signals send a Wake-on-LAN magic packet to
+  `255.255.255.255:9`, resent every 30s, and every 2m after
+  `--host-wake-timeout`. It never gives up. When the API answers, the VM
+  wake runs as usual. With `onboot=1` the VM is already starting; otherwise
+  `start` follows after a minute.
+- **"Off" means no answer at all.** Connection refused, a timeout, no route.
+  An HTTP error such as a 401 means the host is up, and is treated as a
+  fault.
+- **Power cuts.** If the API stops answering in any other state, gpu-power
+  polls every 30s rather than backing off. If work is waiting and the API
+  has been silent for a minute, it sends Wake-on-LAN.
+- **Host networking.** A broadcast from the pod network never leaves the
+  overlay, so the Deployment uses `hostNetwork: true` on the Pis.
+- **Off by default.** The host stage runs only when `WOL_MAC` is set and
+  `--host-idle-grace` is above zero.
 
 ### Keeping it awake by hand
 
@@ -89,6 +127,13 @@ variable.
 | `--maintenance-duration` | `MAINTENANCE_DURATION` | `2h` | |
 | `--observe-only` | `OBSERVE_ONLY` | `false` | |
 | `--leader-elect` | `LEADER_ELECT` | `true` | Lease in `POD_NAMESPACE` |
+| `--host-idle-grace` | `HOST_IDLE_GRACE` | `30m` | VM asleep this long before the host shuts down. `0` turns the host stage off |
+| `--host-shutdown-timeout` | `HOST_SHUTDOWN_TIMEOUT` | `5m` | |
+| `--host-wake-timeout` | `HOST_WAKE_TIMEOUT` | `5m` | Slower host wakes are reported, and packets keep going |
+| `--wol-mac` | `WOL_MAC` | | The host NIC's MAC. Empty turns the host stage off |
+| `--wol-address` | `WOL_ADDRESS` | `255.255.255.255:9` | |
+| `--metrics-bind-address` | `METRICS_BIND_ADDRESS` | `:8080` | |
+| `--health-probe-bind-address` | `HEALTH_PROBE_BIND_ADDRESS` | `:8081` | |
 
 The maintenance wake exists because the kubelet rotates its client
 certificate only while it runs. Unattended upgrades and DaemonSet rollouts
@@ -100,13 +145,17 @@ Served on `:8080/metrics`. Health and readiness probes are on `:8081`.
 
 | Metric | |
 |---|---|
-| `gpu_power_state{state}` | 1 for the current state |
+| `gpu_power_state{state}` | 1 for the current state. The `host-*` states also mean the VM is off |
 | `gpu_power_last_wake_duration_seconds` | From the start call to uncordon |
 | `gpu_power_last_sleep_duration_seconds` | From the shutdown call to `stopped` |
 | `gpu_power_sleeps_aborted_total` | |
 | `gpu_power_sleep_failures_total` | The guest did not stop in time |
 | `gpu_power_wake_timeouts_total` | |
-| `gpu_power_proxmox_api_errors_total{op}` | `status`, `start`, `shutdown` |
+| `gpu_power_proxmox_api_errors_total{op}` | `status`, `start`, `shutdown`, `guests`, `host_shutdown`. Silence in the `host-*` states is not counted |
+| `gpu_power_last_host_wake_duration_seconds` | From the first magic packet to the API answering |
+| `gpu_power_host_shutdown_failures_total` | The call failed, or the API still answered after the timeout |
+| `gpu_power_host_wake_timeouts_total` | |
+| `gpu_power_wol_send_errors_total` | |
 | `gpu_power_node_unreachable_while_running` | |
 | `gpu_power_observe_only` | |
 
@@ -122,8 +171,11 @@ The Kubernetes RBAC is in homelab-infra:
 RBAC cannot limit eviction to one node, so the code only evicts pods whose
 `spec.nodeName` is the GPU node.
 
-The Proxmox token has `VM.Audit` and `VM.PowerMgmt` on `/vms/201` and nothing
-else. See bootstrap-device's README, "Done by hand on Proxmox".
+The Proxmox token has `VM.Audit` and `VM.PowerMgmt` on `/vms/201`. For the
+host stage it also has `VM.Audit` on `/vms`, to see other guests, and
+`Sys.PowerMgmt` on the node. See bootstrap-device's README, "Done by hand on
+Proxmox". The client has no call for `stop`, `reset`, `forceStop` or a node
+`reboot`.
 
 ## Development
 
@@ -146,4 +198,5 @@ CI (`.github/workflows/ci.yml`) runs on the `biwbass` org's ARC runners:
 - **After that:** opens a PR in homelab-infra that bumps the image line, once
   `BUMP_APP_CLIENT_ID` is set.
 
-It needs the repo secrets `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`.
+It needs `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`, shared from the
+`biwbass` org secrets.

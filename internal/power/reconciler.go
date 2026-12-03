@@ -26,6 +26,7 @@ import (
 // replaced by the defaults in withDefaults.
 type Config struct {
 	NodeName string
+	VMID     int // the GPU worker's VM; every other guest blocks a host shutdown
 	// TaintKey is the GPU node's taint (dedicated=gpu:NoSchedule). A Pending
 	// pod that tolerates it is a wake signal.
 	TaintKey string
@@ -41,6 +42,13 @@ type Config struct {
 
 	Maintenance *Window
 
+	// Stage 2 (bootstrap-device ADR 0003). HostIdleGrace is how long the VM
+	// stays asleep before the Proxmox host is shut down too; zero turns the
+	// stage off. It also needs a Waker on the Reconciler.
+	HostIdleGrace       time.Duration
+	HostShutdownTimeout time.Duration // API still answering after this: give up
+	HostWakeTimeout     time.Duration // API not answering after this: report
+
 	// ObserveOnly logs every decision but changes nothing: no Proxmox start or
 	// shutdown, no cordon, no eviction, no Node patch. The state machine runs
 	// on an in-memory copy of the Node's state instead.
@@ -55,9 +63,23 @@ const (
 	soon           = time.Second
 	shortPoll      = 10 * time.Second
 	drainPoll      = 5 * time.Second
+
+	hostDownPolls   = 3                // unanswered polls in a row before a stopping host counts as off
+	hostDownGrace   = time.Minute      // API silent this long, with work waiting: send Wake-on-LAN
+	wolResend       = 30 * time.Second // resend the magic packet this often while waking the host
+	wolResendSlow   = 2 * time.Minute  // ... and this often once the host wake timeout has passed
+	unreachablePoll = 30 * time.Second
 )
 
+// Waker sends a Wake-on-LAN packet to the Proxmox host.
+type Waker interface {
+	Wake(ctx context.Context) error
+}
+
 func (c Config) withDefaults() Config {
+	if c.VMID == 0 {
+		c.VMID = 201
+	}
 	if c.TaintKey == "" {
 		c.TaintKey = "dedicated"
 	}
@@ -76,6 +98,12 @@ func (c Config) withDefaults() Config {
 	if c.UnreachableAfter == 0 {
 		c.UnreachableAfter = 10 * time.Minute
 	}
+	if c.HostShutdownTimeout == 0 {
+		c.HostShutdownTimeout = 5 * time.Minute
+	}
+	if c.HostWakeTimeout == 0 {
+		c.HostWakeTimeout = 5 * time.Minute
+	}
 	return c
 }
 
@@ -88,13 +116,24 @@ type EventRecorder interface {
 // It runs as a single worker, so the in-memory fields need no locking.
 type Reconciler struct {
 	client.Client
-	PVE       proxmox.API
-	Events    EventRecorder
-	Metrics   *Metrics
-	Cfg       Config
-	Now       func() time.Time
+	PVE     proxmox.API
+	Events  EventRecorder
+	Metrics *Metrics
+	Cfg     Config
+	Now     func() time.Time
+	// WOL wakes the Proxmox host. Nil, or Cfg.HostIdleGrace zero, turns
+	// stage 2 off.
+	WOL       Waker
 	shadow    *view     // ObserveOnly: the state the Node would have
 	lastStart time.Time // rate-limits start calls
+	lastWOL   time.Time // rate-limits magic packets
+	// apiDownSince is when the API last stopped answering outside the
+	// host-* states; downPolls counts unanswered polls while host-stopping.
+	apiDownSince time.Time
+	downPolls    int
+	// Report each of these once per episode, not every poll.
+	hostWakeTimeoutFor time.Time
+	hostBusyNoted      bool
 	// Report each wake timeout and unreachable spell once, not every poll.
 	wakeTimeoutFor   time.Time
 	unreachableNoted bool
@@ -138,10 +177,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 	if err := r.Get(ctx, types.NamespacedName{Name: r.Cfg.NodeName}, node); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	vm, err := r.PVE.Status(ctx)
-	if err != nil {
+	v := r.load(node)
+	vm, statusErr := r.PVE.Status(ctx)
+	unreachable := statusErr != nil && proxmox.IsUnreachable(statusErr)
+	if statusErr != nil && !unreachable && !v.State.hostDown() {
+		// The API answered with an error (a bad token, a bad node name):
+		// not a power state, so back off and let a person look.
 		r.Metrics.ProxmoxErrors.WithLabelValues("status").Inc()
-		return ctrl.Result{}, fmt.Errorf("read VM status: %w", err)
+		return ctrl.Result{}, fmt.Errorf("read VM status: %w", statusErr)
 	}
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods); err != nil {
@@ -149,12 +192,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 	}
 
 	now := r.Now()
-	v := r.load(node)
 	s := &step{r: r, ctx: ctx, node: node, vm: vm, pods: pods.Items, now: now, v: v}
-	res, err := s.run()
+	var res ctrl.Result
+	var err error
+	switch {
+	case unreachable:
+		res, err = s.whileUnreachable(statusErr)
+	case statusErr != nil && v.State == StateHostStopping:
+		// Proxmox half way through its own shutdown: still up.
+		res, err = s.hostStillUp()
+	case statusErr != nil:
+		// host-off or host-waking, and the API answers with an error: the
+		// host is booting and its services are not ready yet. Keep waking.
+		logf.FromContext(ctx).V(1).Info("Proxmox API answers but is not ready", "error", statusErr.Error())
+		res, err = s.whileUnreachable(statusErr)
+	default:
+		r.apiDownSince = time.Time{}
+		res, err = s.run()
+		r.checkUnreachable(ctx, node, vm, s.v.State, now)
+	}
 
 	r.Metrics.setState(s.v.State)
-	r.checkUnreachable(ctx, node, vm, s.v.State, now)
 	if res.RequeueAfter <= 0 || res.RequeueAfter > maxPoll {
 		res.RequeueAfter = maxPoll
 	}

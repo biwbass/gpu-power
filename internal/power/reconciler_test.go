@@ -27,18 +27,52 @@ var t0 = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 // ---- fakes ----------------------------------------------------------------
 
 type fakePVE struct {
-	mu        sync.Mutex
-	status    proxmox.VMStatus
-	starts    int
-	shutdowns []time.Duration
-	failNext  error
+	mu            sync.Mutex
+	status        proxmox.VMStatus
+	starts        int
+	shutdowns     []time.Duration
+	failNext      error
+	down          bool // the host is off: nothing answers
+	guests        []proxmox.Guest
+	hostShutdowns int
+	hostFail      error
+	statusErr     error // the API answers, with an error
 }
+
+var errDown = &proxmox.UnreachableError{Method: "GET", Path: "/api2/json", Err: context.DeadlineExceeded}
 
 func (f *fakePVE) Status(context.Context) (proxmox.VMStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.down {
+		return "", errDown
+	}
+	if f.statusErr != nil {
+		return "", f.statusErr
+	}
 	return f.status, nil
 }
+func (f *fakePVE) Guests(context.Context) ([]proxmox.Guest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.guests == nil {
+		return []proxmox.Guest{{Kind: "qemu", VMID: 201, Status: string(f.status)}}, nil
+	}
+	return f.guests, nil
+}
+func (f *fakePVE) ShutdownHost(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hostFail != nil {
+		return f.hostFail
+	}
+	f.hostShutdowns++
+	return nil
+}
+
+type fakeWOL struct{ sent int }
+
+func (f *fakeWOL) Wake(context.Context) error { f.sent++; return nil }
 func (f *fakePVE) Start(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -87,8 +121,9 @@ func newHarness(t *testing.T, cfg Config, vm proxmox.VMStatus, objs ...client.Ob
 // restart replaces the reconciler, as a pod restart would: in-memory state
 // is lost, the Node's label and annotations are not.
 func (h *harness) restart() {
-	cfg := h.r.Cfg
+	cfg, w := h.r.Cfg, h.r.WOL
 	h.r = New(h.c, h.pve, h.ev, h.m, cfg)
+	h.r.WOL = w
 	h.r.Now = func() time.Time { return h.now }
 }
 
@@ -266,9 +301,12 @@ func TestIdleNodeSleeps(t *testing.T) {
 		t.Errorf("state metric asleep = %v", got)
 	}
 	for _, k := range timestampKeys {
-		if _, ok := h.node().Annotations[k]; ok {
+		if _, ok := h.node().Annotations[k]; ok && k != AnnoAsleepSince {
 			t.Errorf("annotation %s left behind", k)
 		}
+	}
+	if got := h.node().Annotations[AnnoAsleepSince]; got != h.now.Format(time.RFC3339) {
+		t.Errorf("asleep-since = %q, want %s", got, h.now.Format(time.RFC3339))
 	}
 }
 

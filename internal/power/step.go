@@ -36,6 +36,10 @@ func (s *step) persist() error { return s.r.persist(s.ctx, s.node, s.v) }
 
 func (s *step) run() (ctrl.Result, error) {
 	switch {
+	case s.v.State == StateHostStopping:
+		return s.hostStillUp()
+	case s.v.State == StateHostOff, s.v.State == StateHostWaking:
+		return s.hostBack()
 	case s.v.State == StateDraining && hasTime(s.v, AnnoShutdownStarted):
 		return s.confirmShutdown()
 	case s.vm == proxmox.StatusStopped:
@@ -96,9 +100,7 @@ func (s *step) whileStopped() (ctrl.Result, error) {
 			s.r.event(s.ctx, s.node, corev1.EventTypeWarning, "StoppedUnexpectedly",
 				"VM is stopped while the node was %s; marking it asleep", s.v.State)
 		}
-		s.v.State = StateAsleep
-		s.v.Unschedulable = true
-		s.v.clearAll()
+		s.enterAsleep()
 		if err := s.persist(); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -109,8 +111,9 @@ func (s *step) whileStopped() (ctrl.Result, error) {
 func (s *step) maybeWake() (ctrl.Result, error) {
 	reason, next := s.wantAwake()
 	if reason == "" {
-		return requeue(untilOrMax(s.now, next)), nil
+		return s.maybeHostOff(next)
 	}
+	s.r.hostBusyNoted = false
 	s.v.State = StateWaking
 	s.v.Unschedulable = true
 	s.v.clearAll()
@@ -341,9 +344,7 @@ func (s *step) confirmShutdown() (ctrl.Result, error) {
 	cfg := s.r.Cfg
 	started, _ := s.v.time(AnnoShutdownStarted)
 	if s.vm == proxmox.StatusStopped {
-		s.v.State = StateAsleep
-		s.v.Unschedulable = true
-		s.v.clearAll()
+		s.enterAsleep()
 		if err := s.persist(); err != nil {
 			return ctrl.Result{}, err
 		}
