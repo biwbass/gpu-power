@@ -11,7 +11,8 @@ import (
 
 // timestampKeys are the annotations the controller owns. The hold annotation
 // is not one of them: it belongs to people, and is only ever read.
-var timestampKeys = []string{AnnoIdleSince, AnnoWakeStarted, AnnoDrainStarted, AnnoShutdownStarted}
+var timestampKeys = []string{AnnoIdleSince, AnnoWakeStarted, AnnoDrainStarted, AnnoShutdownStarted,
+	AnnoAsleepSince, AnnoHostShutdownStarted, AnnoHostWakeStarted}
 
 // view is the part of the Node the controller writes: the state label, the
 // cordon, and its timestamp annotations.

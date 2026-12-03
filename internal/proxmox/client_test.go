@@ -33,6 +33,15 @@ func fakePVE(t *testing.T, status string, code int) (*Client, *[]recorded) {
 			_, _ = io.WriteString(w, `{"data":{"status":"`+status+`","qmpstatus":"`+status+`"}}`)
 			return
 		}
+		// The qemu list gives vmid as a number, the lxc list as a string.
+		if strings.HasSuffix(r.URL.Path, "/nodes/pve/qemu") {
+			_, _ = io.WriteString(w, `{"data":[{"vmid":201,"status":"stopped"},{"vmid":105,"status":"running"}]}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/nodes/pve/lxc") {
+			_, _ = io.WriteString(w, `{"data":[{"vmid":"300","status":"stopped"}]}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"data":"UPID:pve:0001:task"}`)
 	}))
 	t.Cleanup(srv.Close)
@@ -116,5 +125,61 @@ func TestNewValidates(t *testing.T) {
 		if _, err := New(tc.url, tc.node, 201, tc.id, tc.secret); err == nil {
 			t.Errorf("New(%q, %q, %q) succeeded; want an error", tc.url, tc.node, tc.id)
 		}
+	}
+}
+
+func TestGuests(t *testing.T) {
+	c, _ := fakePVE(t, "stopped", http.StatusOK)
+	got, err := c.Guests(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Guest{{"qemu", 201, "stopped"}, {"qemu", 105, "running"}, {"lxc", 300, "stopped"}}
+	if len(got) != len(want) {
+		t.Fatalf("Guests() = %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("guest %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestShutdownHost(t *testing.T) {
+	c, reqs := fakePVE(t, "stopped", http.StatusOK)
+	if err := c.ShutdownHost(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := (*reqs)[0]
+	if r.method != http.MethodPost || r.path != "/api2/json/nodes/pve/status" {
+		t.Errorf("request = %s %s", r.method, r.path)
+	}
+	form, _ := url.ParseQuery(r.body)
+	if form.Get("command") != "shutdown" || len(form) != 1 {
+		t.Errorf("form = %q; want only command=shutdown, never reboot", r.body)
+	}
+}
+
+func TestUnreachableIsNotAnHTTPError(t *testing.T) {
+	// An answer, even a 401, means the host is up.
+	c, _ := fakePVE(t, "", http.StatusUnauthorized)
+	if _, err := c.Status(context.Background()); IsUnreachable(err) {
+		t.Errorf("a 401 counted as unreachable: %v", err)
+	}
+
+	// A closed server answers nothing.
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	down, err := New(srv.URL, "pve", 201, "gpu-power@pve!controller", "s3cr3t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down.http = srv.Client()
+	srv.Close()
+	_, err = down.Status(context.Background())
+	if !IsUnreachable(err) {
+		t.Fatalf("closed server: %v; want unreachable", err)
+	}
+	if strings.Contains(err.Error(), down.baseURL) || strings.Contains(err.Error(), strings.TrimPrefix(down.baseURL, "https://")) {
+		t.Errorf("unreachable error leaks the address: %v", err)
 	}
 }

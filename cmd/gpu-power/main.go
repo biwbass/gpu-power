@@ -1,5 +1,6 @@
 // Command gpu-power powers the GPU worker VM on when GPU work is waiting and
-// off when it has been idle. See README.md and bootstrap-device ADR 0001.
+// off when it has been idle, and the Proxmox host under it too. See README.md
+// and bootstrap-device ADRs 0001 and 0003.
 package main
 
 import (
@@ -21,6 +22,7 @@ import (
 
 	"github.com/biwbass/gpu-power/internal/power"
 	"github.com/biwbass/gpu-power/internal/proxmox"
+	"github.com/biwbass/gpu-power/internal/wol"
 )
 
 // env returns the environment variable, or def. Every flag can be set either
@@ -70,8 +72,10 @@ func main() {
 		vmid          = flag.Int("vmid", envInt("PVE_VMID", 201), "the GPU worker's VM ID (env PVE_VMID)")
 		maintSchedule = flag.String("maintenance-schedule", env("MAINTENANCE_SCHEDULE", "0 3 1 * *"), "cron expression for the maintenance wake; empty disables it (env MAINTENANCE_SCHEDULE)")
 		maintDuration = flag.Duration("maintenance-duration", envDuration("MAINTENANCE_DURATION", 2*time.Hour), "how long each maintenance wake lasts (env MAINTENANCE_DURATION)")
-		metricsAddr   = flag.String("metrics-bind-address", ":8080", "metrics endpoint")
-		probeAddr     = flag.String("health-probe-bind-address", ":8081", "health and readiness endpoint")
+		metricsAddr   = flag.String("metrics-bind-address", env("METRICS_BIND_ADDRESS", ":8080"), "metrics endpoint (env METRICS_BIND_ADDRESS)")
+		probeAddr     = flag.String("health-probe-bind-address", env("HEALTH_PROBE_BIND_ADDRESS", ":8081"), "health and readiness endpoint (env HEALTH_PROBE_BIND_ADDRESS)")
+		wolMAC        = flag.String("wol-mac", env("WOL_MAC", ""), "the Proxmox host's MAC, for Wake-on-LAN; empty turns the host stage off (env WOL_MAC)")
+		wolAddr       = flag.String("wol-address", env("WOL_ADDRESS", wol.DefaultAddress), "where to send the magic packet, host:port (env WOL_ADDRESS)")
 		leaderElect   = flag.Bool("leader-elect", envBool("LEADER_ELECT", true), "use a Lease so only one replica acts (env LEADER_ELECT)")
 		leaderElectNS = flag.String("leader-election-namespace", env("POD_NAMESPACE", ""), "namespace for the Lease (env POD_NAMESPACE)")
 	)
@@ -83,6 +87,9 @@ func main() {
 	flag.DurationVar(&cfg.DrainTimeout, "drain-timeout", envDuration("DRAIN_TIMEOUT", 5*time.Minute), "abort a sleep if pods are still on the node after this (env DRAIN_TIMEOUT)")
 	flag.DurationVar(&cfg.UnreachableAfter, "unreachable-after", envDuration("UNREACHABLE_AFTER", 10*time.Minute), "report a running VM whose Node has not been Ready for this long (env UNREACHABLE_AFTER)")
 	flag.BoolVar(&cfg.RequireGPU, "require-gpu", envBool("REQUIRE_GPU", true), "a wake is done only once nvidia.com/gpu is allocatable (env REQUIRE_GPU)")
+	flag.DurationVar(&cfg.HostIdleGrace, "host-idle-grace", envDuration("HOST_IDLE_GRACE", 30*time.Minute), "VM asleep this long before the Proxmox host is shut down too; 0 turns that off (env HOST_IDLE_GRACE)")
+	flag.DurationVar(&cfg.HostShutdownTimeout, "host-shutdown-timeout", envDuration("HOST_SHUTDOWN_TIMEOUT", 5*time.Minute), "give up on a host shutdown if the API still answers after this (env HOST_SHUTDOWN_TIMEOUT)")
+	flag.DurationVar(&cfg.HostWakeTimeout, "host-wake-timeout", envDuration("HOST_WAKE_TIMEOUT", 5*time.Minute), "report a host wake that takes longer than this (env HOST_WAKE_TIMEOUT)")
 	flag.BoolVar(&cfg.ObserveOnly, "observe-only", envBool("OBSERVE_ONLY", false), "log decisions but change nothing (env OBSERVE_ONLY)")
 
 	opts := zap.Options{}
@@ -106,6 +113,21 @@ func main() {
 	if err != nil {
 		fail("bad Proxmox settings", err)
 	}
+	cfg.VMID = *vmid
+
+	var waker power.Waker
+	switch {
+	case *wolMAC == "":
+		log.Info("no WOL_MAC: the Proxmox host stays on (stage 2 off)")
+	case cfg.HostIdleGrace <= 0:
+		log.Info("HOST_IDLE_GRACE is 0: the Proxmox host stays on (stage 2 off)")
+	default:
+		s, err := wol.New(*wolMAC, *wolAddr)
+		if err != nil {
+			fail("bad Wake-on-LAN settings", err)
+		}
+		waker = s
+	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Metrics:                 metricsserver.Options{BindAddress: *metricsAddr},
@@ -124,6 +146,7 @@ func main() {
 
 	m := power.NewMetrics(metrics.Registry)
 	r := power.New(mgr.GetClient(), pve, mgr.GetEventRecorder("gpu-power"), m, cfg)
+	r.WOL = waker
 	if err := r.SetupWithManager(mgr); err != nil {
 		fail("set up controller", err)
 	}
@@ -135,7 +158,8 @@ func main() {
 	}
 
 	log.Info("starting", "node", cfg.NodeName, "vmid", *vmid, "observeOnly", cfg.ObserveOnly,
-		"idleGrace", cfg.IdleGrace, "maintenance", *maintSchedule)
+		"idleGrace", cfg.IdleGrace, "hostStage", waker != nil, "hostIdleGrace", cfg.HostIdleGrace,
+		"maintenance", *maintSchedule)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		fail("manager stopped", err)
 	}

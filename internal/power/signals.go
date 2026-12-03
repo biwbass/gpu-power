@@ -16,6 +16,10 @@ const (
 	AnnoWakeStarted     = "power.homelab.internal/wake-started"
 	AnnoDrainStarted    = "power.homelab.internal/drain-started"
 	AnnoShutdownStarted = "power.homelab.internal/shutdown-started"
+	// Stage 2 (bootstrap-device ADR 0003): the Proxmox host itself.
+	AnnoAsleepSince         = "power.homelab.internal/asleep-since"
+	AnnoHostShutdownStarted = "power.homelab.internal/host-shutdown-started"
+	AnnoHostWakeStarted     = "power.homelab.internal/host-wake-started"
 
 	HoldAwake = "awake"
 
@@ -31,9 +35,20 @@ const (
 	StateAwake    State = "awake"
 	StateDraining State = "draining"
 	StateAsleep   State = "asleep"
+
+	// The host's states. The VM is off in all three, so for alerting they
+	// count as asleep.
+	StateHostStopping State = "host-stopping"
+	StateHostOff      State = "host-off"
+	StateHostWaking   State = "host-waking"
 )
 
-var allStates = []State{StateWaking, StateAwake, StateDraining, StateAsleep}
+var allStates = []State{StateWaking, StateAwake, StateDraining, StateAsleep,
+	StateHostStopping, StateHostOff, StateHostWaking}
+
+func (s State) hostDown() bool {
+	return s == StateHostStopping || s == StateHostOff || s == StateHostWaking
+}
 
 // isDaemonSetPod reports whether a DaemonSet owns the pod. Those stay bound to
 // the node while it sleeps, so they neither keep it awake nor get drained.

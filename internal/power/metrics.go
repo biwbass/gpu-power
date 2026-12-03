@@ -16,6 +16,11 @@ type Metrics struct {
 	ProxmoxErrors         *prometheus.CounterVec
 	UnreachableWhileAwake prometheus.Gauge
 	ObserveOnly           prometheus.Gauge
+
+	LastHostWakeSeconds  prometheus.Gauge
+	HostShutdownFailures prometheus.Counter
+	HostWakeTimeouts     prometheus.Counter
+	WOLErrors            prometheus.Counter
 }
 
 // NewMetrics creates the collectors and registers them with reg.
@@ -57,10 +62,27 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "gpu_power_observe_only",
 			Help: "1 when the controller only logs what it would do.",
 		}),
+		LastHostWakeSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gpu_power_last_host_wake_duration_seconds",
+			Help: "Time from the first Wake-on-LAN packet to the Proxmox API answering, for the last host wake.",
+		}),
+		HostShutdownFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gpu_power_host_shutdown_failures_total",
+			Help: "Host shutdowns that failed to start or did not finish in time. The host was left on.",
+		}),
+		HostWakeTimeouts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gpu_power_host_wake_timeouts_total",
+			Help: "Host wakes where the API had not answered by the host wake timeout.",
+		}),
+		WOLErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gpu_power_wol_send_errors_total",
+			Help: "Wake-on-LAN packets that could not be sent.",
+		}),
 	}
 	reg.MustRegister(m.State, m.LastWakeSeconds, m.LastSleepSeconds, m.SleepsAborted,
-		m.SleepFailures, m.WakeTimeouts, m.ProxmoxErrors, m.UnreachableWhileAwake, m.ObserveOnly)
-	for _, op := range []string{"status", "start", "shutdown"} {
+		m.SleepFailures, m.WakeTimeouts, m.ProxmoxErrors, m.UnreachableWhileAwake, m.ObserveOnly,
+		m.LastHostWakeSeconds, m.HostShutdownFailures, m.HostWakeTimeouts, m.WOLErrors)
+	for _, op := range []string{"status", "start", "shutdown", "guests", "host_shutdown"} {
 		m.ProxmoxErrors.WithLabelValues(op)
 	}
 	return m
