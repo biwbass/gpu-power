@@ -42,7 +42,8 @@ func (s *step) enterAsleep() {
 func (s *step) maybeHostOff(next time.Time) (ctrl.Result, error) {
 	r, cfg := s.r, s.r.Cfg
 	wait := untilOrMax(s.now, next)
-	if !r.hostStage() {
+	if !r.hostStage() || s.maintenance() {
+		// In maintenance the host is left as it is: someone is working on it.
 		return requeue(wait), nil
 	}
 	since, ok := s.v.time(AnnoAsleepSince)
@@ -196,6 +197,18 @@ func (s *step) whileUnreachable(apiErr error) (ctrl.Result, error) {
 		}
 
 	case StateHostWaking:
+		if s.maintenance() {
+			// The hold arrived mid-wake: stop sending magic packets.
+			s.v.State = StateHostOff
+			s.v.clearAll()
+			if err := s.persist(); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.lastWOL, r.hostWakeTimeoutFor = time.Time{}, time.Time{}
+			r.event(s.ctx, s.node, corev1.EventTypeNormal, "HostWakeCancelled",
+				"%s=%s is set; no more Wake-on-LAN", AnnoHold, HoldMaintenance)
+			return requeue(soon), nil
+		}
 		return s.resendWake()
 
 	default:

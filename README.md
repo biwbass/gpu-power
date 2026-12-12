@@ -97,6 +97,25 @@ kubectl annotate node gpu.k8s.internal power.homelab.internal/hold-
 The first command blocks sleep and wakes the VM if it is asleep. The second
 removes the hold.
 
+### Hardware maintenance
+
+```bash
+kubectl annotate node gpu.k8s.internal --overwrite power.homelab.internal/hold=maintenance
+```
+
+For work on the Proxmox host or the GPU. While it is set, nothing wakes the
+VM or the host: not a Pending GPU pod, not the maintenance window, not a power
+cut. A wake already under way stops (no more `start` calls or magic packets).
+gpu-power also never shuts the host down, so it stays as you leave it. An idle
+VM still goes to sleep as usual, which keeps the state label true for the
+alert rules. Remove the hold with the same `hold-` command as above; any work
+still waiting then wakes it.
+
+It replaces `hold=awake`, since both use the one annotation. The
+`gpu_power_maintenance` gauge is 1 while it is set, and the Node gets a
+`MaintenanceOn` and a `MaintenanceOff` Event. Not to be confused with the
+maintenance window below, which wakes the VM and which this overrides.
+
 ### Observe-only
 
 `--observe-only` (`OBSERVE_ONLY=true`) runs the state machine on an in-memory

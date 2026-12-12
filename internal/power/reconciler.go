@@ -137,6 +137,9 @@ type Reconciler struct {
 	// Report each wake timeout and unreachable spell once, not every poll.
 	wakeTimeoutFor   time.Time
 	unreachableNoted bool
+	// maintenance is the hold=maintenance seen on the last pass, to record
+	// one Event when it is set or removed.
+	maintenance bool
 }
 
 // New returns a Reconciler with defaults applied.
@@ -178,6 +181,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	v := r.load(node)
+	if m := inMaintenance(node); m != r.maintenance {
+		r.maintenance = m
+		if m {
+			r.Metrics.Maintenance.Set(1)
+			r.event(ctx, node, corev1.EventTypeNormal, "MaintenanceOn",
+				"%s=%s: no wakes and no host shutdown until it is removed", AnnoHold, HoldMaintenance)
+		} else {
+			r.Metrics.Maintenance.Set(0)
+			r.event(ctx, node, corev1.EventTypeNormal, "MaintenanceOff", "Maintenance hold removed")
+		}
+	}
 	vm, statusErr := r.PVE.Status(ctx)
 	unreachable := statusErr != nil && proxmox.IsUnreachable(statusErr)
 	if statusErr != nil && !unreachable && !v.State.hostDown() {
