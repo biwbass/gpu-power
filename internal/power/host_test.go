@@ -414,3 +414,101 @@ func TestHostBootingWithAPIErrorsKeepsWaking(t *testing.T) {
 	h2.reconcile()
 	h2.expect(StateHostStopping, true)
 }
+
+func maintenanceHold() map[string]string { return map[string]string{AnnoHold: HoldMaintenance} }
+
+func TestMaintenanceHoldBlocksEveryWake(t *testing.T) {
+	w, err := ParseWindow("0 3 1 * *", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := hostCfg()
+	cfg.Maintenance = w
+
+	// VM asleep, a GPU pod waiting, inside the maintenance window: no start.
+	h, _ := hostHarness(t, cfg, proxmox.StatusStopped, sleepingNode(StateAsleep, maintenanceHold()), pendingGPUPod("llama"))
+	h.now = time.Date(2027, 1, 1, 3, 30, 0, 0, time.UTC)
+	h.reconcile()
+	h.expect(StateAsleep, true)
+	if h.pve.starts != 0 {
+		t.Fatal("started the VM during maintenance")
+	}
+	if testutil.ToFloat64(h.m.Maintenance) != 1 || h.countEvents("MaintenanceOn") != 1 {
+		t.Error("maintenance not reported")
+	}
+
+	// Host off, work waiting: no Wake-on-LAN.
+	h2, wol := hostHarness(t, cfg, proxmox.StatusStopped, sleepingNode(StateHostOff, maintenanceHold()), pendingGPUPod("llama"))
+	h2.pve.down = true
+	h2.reconcile()
+	h2.now = h2.now.Add(10 * time.Minute)
+	h2.reconcile()
+	h2.expect(StateHostOff, true)
+	if wol.sent != 0 {
+		t.Fatalf("sent %d magic packets during maintenance", wol.sent)
+	}
+
+	// A power cut while asleep, work waiting: still no Wake-on-LAN.
+	h3, wol3 := hostHarness(t, cfg, proxmox.StatusStopped, sleepingNode(StateAsleep, maintenanceHold()), pendingGPUPod("llama"))
+	h3.pve.down = true
+	for i := 0; i < 5; i++ {
+		h3.reconcile()
+		h3.now = h3.now.Add(time.Minute)
+	}
+	if wol3.sent != 0 {
+		t.Fatalf("sent %d magic packets after a power cut during maintenance", wol3.sent)
+	}
+}
+
+func TestMaintenanceHoldNeverShutsTheHostDown(t *testing.T) {
+	h, _ := hostHarness(t, hostCfg(), proxmox.StatusStopped,
+		sleepingNode(StateAsleep, map[string]string{AnnoHold: HoldMaintenance, AnnoAsleepSince: stamp(t0)}))
+	h.now = t0.Add(2 * time.Hour)
+	h.reconcile()
+	h.expect(StateAsleep, true)
+	if h.pve.hostShutdowns != 0 {
+		t.Fatal("shut the host down during maintenance")
+	}
+
+	// Removing the hold lets the host stage carry on.
+	n := h.node()
+	delete(n.Annotations, AnnoHold)
+	if err := h.c.Update(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	h.expect(StateHostStopping, true)
+	if h.countEvents("MaintenanceOff") != 1 {
+		t.Error("removal not reported")
+	}
+}
+
+func TestMaintenanceHoldStillLetsAnIdleVMSleep(t *testing.T) {
+	n := readyNode(StateAwake, false, true)
+	n.Annotations = map[string]string{AnnoHold: HoldMaintenance, AnnoIdleSince: stamp(t0)}
+	h := newHarness(t, defaultCfg(), proxmox.StatusRunning, n, cilium(true))
+	h.now = t0.Add(11 * time.Minute)
+	h.reconcile()
+	h.expect(StateDraining, true)
+}
+
+func TestMaintenanceHoldCancelsAWakeInProgress(t *testing.T) {
+	h, _ := hostHarness(t, hostCfg(), proxmox.StatusStopped,
+		sleepingNode(StateWaking, map[string]string{AnnoHold: HoldMaintenance, AnnoWakeStarted: stamp(t0)}))
+	h.reconcile()
+	h.expect(StateAsleep, true)
+	if h.pve.starts != 0 || h.countEvents("WakeCancelled") != 1 {
+		t.Errorf("starts = %d, events = %v", h.pve.starts, h.ev.reasons)
+	}
+
+	h2, wol := hostHarness(t, hostCfg(), proxmox.StatusStopped,
+		sleepingNode(StateHostWaking, map[string]string{AnnoHold: HoldMaintenance, AnnoHostWakeStarted: stamp(t0)}))
+	h2.pve.down = true
+	h2.reconcile()
+	h2.now = h2.now.Add(time.Minute)
+	h2.reconcile()
+	h2.expect(StateHostOff, true)
+	if wol.sent != 0 || h2.countEvents("HostWakeCancelled") != 1 {
+		t.Errorf("packets = %d, events = %v", wol.sent, h2.ev.reasons)
+	}
+}

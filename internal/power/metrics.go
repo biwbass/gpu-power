@@ -16,6 +16,7 @@ type Metrics struct {
 	ProxmoxErrors         *prometheus.CounterVec
 	UnreachableWhileAwake prometheus.Gauge
 	ObserveOnly           prometheus.Gauge
+	Maintenance           prometheus.Gauge
 
 	LastHostWakeSeconds  prometheus.Gauge
 	HostShutdownFailures prometheus.Counter
@@ -62,6 +63,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "gpu_power_observe_only",
 			Help: "1 when the controller only logs what it would do.",
 		}),
+		Maintenance: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gpu_power_maintenance",
+			Help: "1 while the node has power.homelab.internal/hold=maintenance: no wakes and no host shutdown.",
+		}),
 		LastHostWakeSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "gpu_power_last_host_wake_duration_seconds",
 			Help: "Time from the first Wake-on-LAN packet to the Proxmox API answering, for the last host wake.",
@@ -80,7 +85,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 	}
 	reg.MustRegister(m.State, m.LastWakeSeconds, m.LastSleepSeconds, m.SleepsAborted,
-		m.SleepFailures, m.WakeTimeouts, m.ProxmoxErrors, m.UnreachableWhileAwake, m.ObserveOnly,
+		m.SleepFailures, m.WakeTimeouts, m.ProxmoxErrors, m.UnreachableWhileAwake, m.ObserveOnly, m.Maintenance,
 		m.LastHostWakeSeconds, m.HostShutdownFailures, m.HostWakeTimeouts, m.WOLErrors)
 	for _, op := range []string{"status", "start", "shutdown", "guests", "host_shutdown"} {
 		m.ProxmoxErrors.WithLabelValues(op)

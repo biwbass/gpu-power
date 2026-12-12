@@ -21,7 +21,14 @@ const (
 	AnnoHostShutdownStarted = "power.homelab.internal/host-shutdown-started"
 	AnnoHostWakeStarted     = "power.homelab.internal/host-wake-started"
 
-	HoldAwake = "awake"
+	// Values of AnnoHold. awake keeps the VM up and wakes it. maintenance is
+	// for hardware work on the host: nothing wakes the VM or the host, not
+	// even work waiting or the maintenance window, and the host is never
+	// shut down. An idle VM still goes to sleep, so the state label stays
+	// true. Not to be confused with the maintenance window
+	// (--maintenance-schedule), which wakes the VM and which this overrides.
+	HoldAwake       = "awake"
+	HoldMaintenance = "maintenance"
 
 	GPUResource corev1.ResourceName = "nvidia.com/gpu"
 )

@@ -55,6 +55,9 @@ func hasTime(v view, key string) bool { _, ok := v.Times[key]; return ok }
 // nothing needs it. The second value is the next time that could change
 // on its own (the next maintenance window boundary), or zero.
 func (s *step) wantAwake() (string, time.Time) {
+	if s.maintenance() {
+		return "", time.Time{}
+	}
 	if s.node.Annotations[AnnoHold] == HoldAwake {
 		return "the " + AnnoHold + "=" + HoldAwake + " annotation is set", time.Time{}
 	}
@@ -67,6 +70,12 @@ func (s *step) wantAwake() (string, time.Time) {
 	}
 	return "", boundary
 }
+
+// maintenance reports whether the hold=maintenance annotation is set: no wakes
+// and no host shutdown until it is removed.
+func (s *step) maintenance() bool { return inMaintenance(s.node) }
+
+func inMaintenance(n *corev1.Node) bool { return n.Annotations[AnnoHold] == HoldMaintenance }
 
 func untilOrMax(now, t time.Time) time.Duration {
 	if t.IsZero() {
@@ -85,6 +94,18 @@ func (s *step) whileStopped() (ctrl.Result, error) {
 	case StateAsleep:
 		return s.maybeWake()
 	case StateWaking:
+		if s.maintenance() {
+			// The hold arrived mid-wake: stop sending start, and count the VM
+			// as asleep again.
+			s.enterAsleep()
+			s.r.lastStart = time.Time{}
+			if err := s.persist(); err != nil {
+				return ctrl.Result{}, err
+			}
+			s.r.event(s.ctx, s.node, corev1.EventTypeNormal, "WakeCancelled",
+				"VM still stopped and %s=%s is set; not starting it", AnnoHold, HoldMaintenance)
+			return requeue(soon), nil
+		}
 		// Start was sent but the VM is not up yet. Proxmox answers start with
 		// a task ID straight away, so give it a moment, then send it again.
 		if err := s.start(); err != nil {
