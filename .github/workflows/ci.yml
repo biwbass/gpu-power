@@ -54,6 +54,9 @@ jobs:
     # a tag into the registry.
     if: github.event_name != 'pull_request'
     runs-on: biwbass
+    permissions:
+      contents: read
+      id-token: write # to log in to the registry
     outputs:
       tag: ${{ steps.tag.outputs.sha }}
 
@@ -64,16 +67,6 @@ jobs:
         id: tag
         run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
-      # Anonymous pull, authenticated push -- see apps/registry/README.md in
-      # homelab-infra. The credentials are the zot htpasswd account.
-      - name: Log in to the registry
-        env:
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-        run: |
-          printf '%s' "$REGISTRY_PASSWORD" \
-            | docker login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin
-
       # A docker-container builder, because the default docker driver cannot
       # push a multi-platform manifest list. The Dockerfile cross-compiles, so
       # amd64 needs no emulation on the arm64 runner.
@@ -82,13 +75,23 @@ jobs:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.sha }}
         run: |
           docker buildx create --name gpu-power --driver docker-container --use
-          docker buildx build \
-            --platform linux/arm64,linux/amd64 \
-            --tag "$IMAGE" \
-            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
-            --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --push \
-            .
+          args=(
+            --platform "linux/arm64,linux/amd64"
+            --tag "$IMAGE"
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+            --label "org.opencontainers.image.revision=${{ github.sha }}"
+          )
+          docker buildx build "${args[@]}" .
+
+          # The registry accepts this job's GitHub OIDC token, so there is no
+          # stored credential: see apps/registry/README.md in homelab-infra.
+          # Log in only now: the token lasts minutes, and a build can outlast it.
+          curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=zot" | jq -r .value \
+            | docker login "$REGISTRY" --username oidc --password-stdin
+
+          # Pushes the build above from the builder's cache.
+          docker buildx build "${args[@]}" --push .
 
       - name: Clean up
         if: always()
