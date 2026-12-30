@@ -217,5 +217,5 @@ CI (`.github/workflows/ci.yml`) runs on the `biwbass` org's ARC runners:
 - **After that:** opens a PR in homelab-infra that bumps the image line, once
   `BUMP_APP_CLIENT_ID` is set.
 
-It needs `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`, shared from the
-`biwbass` org secrets.
+The push needs no stored credential: the registry accepts the job's GitHub OIDC
+token (`apps/registry/README.md` in homelab-infra).
